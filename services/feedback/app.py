@@ -5,12 +5,16 @@ The public surface is write-only except for a liveness endpoint:
 
     GET  /feedback/health
     POST /feedback/submissions
+
+The read-only review page is exposed only through nginx Basic Auth:
+
+    GET  /feedback/admin
 """
 
 import logging
 import re
 
-from flask import Flask, jsonify, request
+from flask import Flask, abort, jsonify, render_template, request
 from flask_cors import CORS
 
 from db import init_db
@@ -40,6 +44,33 @@ def _clean_text(value: str) -> str:
 @app.get("/feedback/health")
 def health():
     return jsonify({"ok": True})
+
+
+@app.after_request
+def protect_admin_response(response):
+    if request.path == "/feedback/admin":
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Robots-Tag"] = "noindex, nofollow"
+    return response
+
+
+@app.get("/feedback/admin")
+def admin():
+    """Render the nginx-authenticated, read-only feedback review page."""
+    selected_status = request.args.get("status", "new")
+    if selected_status == "all":
+        status_filter = None
+    elif selected_status in repository.STATUSES:
+        status_filter = selected_status
+    else:
+        abort(400)
+
+    return render_template(
+        "admin.html",
+        counts=repository.get_status_counts(),
+        selected_status=selected_status,
+        submissions=repository.list_submissions(status=status_filter, limit=100),
+    )
 
 
 @app.post("/feedback/submissions")

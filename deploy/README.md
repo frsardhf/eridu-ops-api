@@ -204,13 +204,31 @@ hidden honeypot field. Nginx caps request bodies at 16 KB and rate-limits the
 route. The independent Flask service validates a 2,000-character message limit
 and stores no contact information or raw IP address.
 
-Review it from the VPS, with no public admin endpoint:
+Review and change statuses directly from the VPS CLI:
 
 ```bash
 cd /opt/eridu-ops-api/services/feedback
 sudo -u eridu bash -c 'FEEDBACK_DB_PATH=/opt/eridu-ops-api/var/feedback.sqlite .venv/bin/python cli.py list'
 sudo -u eridu bash -c 'FEEDBACK_DB_PATH=/opt/eridu-ops-api/var/feedback.sqlite .venv/bin/python cli.py status 12 reviewed'
 ```
+
+### Private browser review
+
+`GET /feedback/admin` renders a read-only review page. Gunicorn binds only to
+localhost, and nginx protects the public URL with Basic Auth. Create the
+password file directly on the VPS:
+
+```bash
+apt install -y apache2-utils
+htpasswd -c /etc/nginx/eridu-feedback.htpasswd frsardhf
+chown root:www-data /etc/nginx/eridu-feedback.htpasswd
+chmod 640 /etc/nginx/eridu-feedback.htpasswd
+```
+
+The `htpasswd` command prompts for the password, so it does not need to appear
+in the shell command or repository. After installing and reloading the nginx
+configuration, open `https://api.eriduops.com/feedback/admin`. The page is
+read-only; use `cli.py status ID reviewed` or `archived` to change status.
 
 #### Existing VPS one-time activation
 
@@ -229,6 +247,11 @@ sudo -u eridu bash -c 'cd /opt/eridu-ops-api/services/feedback && FEEDBACK_DB_PA
 install -m 644 deploy/eridu-feedback.service /etc/systemd/system/eridu-feedback.service
 systemctl daemon-reload
 systemctl enable --now eridu-feedback
+
+apt install -y apache2-utils
+htpasswd -c /etc/nginx/eridu-feedback.htpasswd frsardhf
+chown root:www-data /etc/nginx/eridu-feedback.htpasswd
+chmod 640 /etc/nginx/eridu-feedback.htpasswd
 
 install -m 644 deploy/eridu-api.nginx.conf /etc/nginx/sites-available/eridu-api
 sed -i 's/__DOMAIN__/api.eriduops.com/g' /etc/nginx/sites-available/eridu-api

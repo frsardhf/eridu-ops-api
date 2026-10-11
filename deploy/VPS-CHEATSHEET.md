@@ -4,10 +4,11 @@
 ssh root@109.123.250.18
 ```
 
-Two services behind one nginx (see [README.md](README.md)):
+Three services behind one nginx (see [README.md](README.md)):
 
 - **eridu-parser** — inventory screenshot parser (gunicorn `127.0.0.1:5001`)
 - **eridu-bond100** — Bond 100 Hall API + daily arona sweep (gunicorn `127.0.0.1:5002`)
+- **eridu-feedback** — anonymous submission API + private review page (gunicorn `127.0.0.1:5003`)
 
 ## Full reinstall / first-time setup
 
@@ -22,6 +23,8 @@ systemctl status  eridu-parser
 systemctl restart eridu-parser                     # after parser code changes
 systemctl status  eridu-bond100                    # the wall API (serves /bond100/*)
 systemctl restart eridu-bond100                    # after bond100 SERVING code changes
+systemctl status  eridu-feedback                   # submissions + private review page
+systemctl restart eridu-feedback                   # after feedback service changes
 systemctl list-timers eridu-bond100-sweep.timer    # daily sweep schedule (repo default 05:30 Asia/Jakarta)
 systemctl status  eridu-bond100-sweep.service      # last sweep run result
 ```
@@ -31,6 +34,7 @@ systemctl status  eridu-bond100-sweep.service      # last sweep run result
 ```bash
 journalctl -u eridu-parser -f
 journalctl -u eridu-bond100 -f                             # wall API live
+journalctl -u eridu-feedback -f                            # feedback API live
 journalctl -u eridu-bond100-sweep.service -n 20 --no-pager # daily sweep outcome
 journalctl -u eridu-parser --since "1 hour ago"
 ```
@@ -46,6 +50,9 @@ cd /opt/eridu-ops-api && git pull && systemctl restart eridu-bond100
 
 # Bond100 sweep LOGIC only (sweep_rank.py / rank_client.py / wall_store.py):
 cd /opt/eridu-ops-api && git pull            # oneshot; next timer picks it up, no restart
+
+# Feedback service:
+cd /opt/eridu-ops-api && git pull && systemctl restart eridu-feedback
 
 # Bond100 unit file changed (deploy/eridu-bond100-sweep.service):
 cd /opt/eridu-ops-api && git pull
@@ -156,4 +163,8 @@ systemctl restart eridu-parser
 # Bond100:
 sudo -u eridu bash -c "cd /opt/eridu-ops-api/services/bond100 && source .venv/bin/activate && pip install -r requirements.txt"
 systemctl restart eridu-bond100
+
+# Feedback:
+sudo -u eridu bash -c "cd /opt/eridu-ops-api/services/feedback && source .venv/bin/activate && pip install -r requirements.txt"
+systemctl restart eridu-feedback
 ```

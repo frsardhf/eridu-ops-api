@@ -27,6 +27,46 @@ class FeedbackSubmissionTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json(), {"ok": True})
 
+    def test_admin_lists_feedback_with_escaped_message(self) -> None:
+        with sqlite3.connect(os.environ["FEEDBACK_DB_PATH"]) as conn:
+            conn.execute(
+                """
+                INSERT INTO feedback_submissions (category, message, page, locale)
+                VALUES (?, ?, ?, ?)
+                """,
+                ("bug_report", "<script>alert('nope')</script>", "/hall", "en"),
+            )
+
+        response = self.client.get("/feedback/admin")
+        body = response.get_data(as_text=True)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("&lt;script&gt;alert", body)
+        self.assertNotIn("<script>alert", body)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertEqual(response.headers["X-Robots-Tag"], "noindex, nofollow")
+
+    def test_admin_filters_by_status(self) -> None:
+        with sqlite3.connect(os.environ["FEEDBACK_DB_PATH"]) as conn:
+            conn.execute(
+                """
+                INSERT INTO feedback_submissions (category, message, page, locale, status)
+                VALUES ('suggestion', 'New item', '/', 'en', 'new'),
+                       ('other', 'Archived item', '/hall', 'jp', 'archived')
+                """
+            )
+
+        response = self.client.get("/feedback/admin?status=archived")
+        body = response.get_data(as_text=True)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Archived item", body)
+        self.assertNotIn("New item", body)
+
+    def test_admin_rejects_unknown_status(self) -> None:
+        response = self.client.get("/feedback/admin?status=unknown")
+        self.assertEqual(response.status_code, 400)
+
     def test_valid_submission_is_stored_without_contact_data(self) -> None:
         response = self.client.post(
             "/feedback/submissions",

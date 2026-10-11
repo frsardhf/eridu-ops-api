@@ -198,6 +198,9 @@ An independent one-worker Flask service on port 5003 accepts
 `POST /feedback/submissions` with a category, message, page, and locale. It has
 no public read endpoint; review submissions with `services/feedback/cli.py`.
 
+The optional read-only browser review page at `/feedback/admin` is protected by
+nginx Basic Auth. Its password file exists only on the VPS.
+
 Feedback lives in its own durable `feedback.sqlite` database and must be backed
 up, unlike the regenerable Hall cache. Implementation and operating instructions
 live in [`services/feedback`](services/feedback/README.md).

@@ -95,6 +95,24 @@ def get_submission(submission_id: int) -> FeedbackSubmission | None:
         conn.close()
 
 
+def get_status_counts() -> dict[str, int]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT status, COUNT(*) AS count
+            FROM feedback_submissions
+            GROUP BY status
+            """
+        ).fetchall()
+        counts = {status: 0 for status in STATUSES}
+        counts.update({str(row["status"]): int(row["count"]) for row in rows})
+        counts["all"] = sum(counts.values())
+        return counts
+    finally:
+        conn.close()
+
+
 def set_status(submission_id: int, status: FeedbackStatus) -> bool:
     conn = get_connection()
     try:

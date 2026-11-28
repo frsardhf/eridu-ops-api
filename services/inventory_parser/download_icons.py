@@ -38,7 +38,7 @@ ITEM_INCLUDE_FILTER = {
 EQUIPMENT_INCLUDE_FILTER = {
     'category':    {'Exp', 'WeaponExpGrowthA', 'WeaponExpGrowthB', 'WeaponExpGrowthC', 'WeaponExpGrowthZ'},
     'recipecost':  {1500, 10000, 25000, 50000, 75000, 100000, 125000, 150000, 175000},
-    'id':          set(range(501000, 510000, 1000)),
+    'id':          set(range(1000, 10000, 1000)) | set(range(501000, 510000, 1000)),
 }
 
 
@@ -92,7 +92,7 @@ def _item_passes_filter(item: dict, inventory_type: str) -> bool:
 def _icon_filename(item: dict, inventory_type: str) -> str:
     """Return the .webp filename for the icon (without directory)."""
     icon = item['Icon']
-    if inventory_type == 'equipment' and item.get('Tier', 0) != 0:
+    if inventory_type == 'equipment' and (item.get('Tier') or 0) >= 2:
         icon = f'{icon}_piece'
     return f'{icon}.webp'
 

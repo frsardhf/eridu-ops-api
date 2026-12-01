@@ -126,9 +126,10 @@ player's rut moved 365ms across a refresh). Separately, a tail can't see
 **removals** (an unregistered player sits mid-list, never re-fetched), and a
 shrink hidden inside a larger growth (`+9 join / -8 leave = +1 net`) never trips
 the shrink guard, so ghosts accumulate. `--global`'s atomic rebuild sidesteps
-both. `--tail` (+ `--tail --dry-run`) is kept only as a manual debug tool; if a
-future probe finds a genuinely stable anchor (e.g. equipment ServerId) it could
-return as an optimization on top of a periodic `--global`.
+both. `--tail` (+ `--tail --dry-run`) is kept as a manual debug tool. The
+September 30 VPS probe found equipment `ServerId` promising for matching
+entries when present. The daily replay below measures which changes a bounded
+scan would discover.
 
 The recovery (both paths): arona's `/rank` 500s ("服务器内部错误") on pages holding
 certain broken student records (same ids that 500 per-student, e.g. Rio Armed
@@ -136,6 +137,20 @@ certain broken student records (same ids that 500 per-student, e.g. Rio Armed
 poisoned page at size 5, then drills the bad chunk at size 1, losing only the
 genuinely-broken record. It publishes only when everything is accounted for
 (`fetched + lost == extension`), so a cut/partial fetch never regresses the wall.
+
+Each published global sweep also replays a hypothetical scan of the last three
+50-entry pages using that run's responses. The first complete, loss-free sweep
+saves a private fingerprint baseline. Later runs report equipment ID coverage,
+candidate additions and renames a tail scan would miss, and duplicate or
+unresolved identities. Each comparison starts from the previous complete,
+loss-free sweep. The full sweep remains the source for publication.
+
+The journal's `tail shadow:` JSON line reports `actual_calls` (the full sweep's
+request attempts), `quota_calls` (the ledger charge), `replay_calls` (the estimated
+tail cost, including a page-one count probe and recovery in the sampled pages),
+and `extra_calls` (zero). Check these logs after the regular timer runs.
+`--tail --dry-run` sends live Arona requests and serves a separate diagnostic
+purpose.
 
 ```bash
 cd /opt/eridu-ops-api/services/bond100

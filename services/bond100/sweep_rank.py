@@ -32,6 +32,7 @@ from datetime import date
 
 import budget
 import rank_client
+import tail_shadow
 import wall_store
 from db import get_connection, init_db, primary_student_id
 
@@ -185,6 +186,8 @@ def run_global(publish: bool = True, force: bool = False) -> None:
             print(f"global fetch incomplete: {len(records)} fetched + {lost} lost != {extension} "
                   f"in {calls} calls (sweep budget left was {budget_left}); served wall unchanged.")
             conn.commit()
+            if publish:
+                tail_shadow.log_replay(res)
             return
 
         by_student: dict[int, list] = {}
@@ -230,6 +233,7 @@ def run_global(publish: bool = True, force: bool = False) -> None:
     if publish:
         summary, _ = wall_store.assemble_wall()
         print(f"published: served wall total={summary['total']} ({len(summary['students'])} students)")
+        tail_shadow.log_replay(res)
 
 
 def run_tail(publish: bool = True, force: bool = False, dry_run: bool = False) -> None:

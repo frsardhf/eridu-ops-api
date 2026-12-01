@@ -13,9 +13,9 @@ Response shape (probed live against arona):
     server     -- per-server id; we keep the global ones (5-9)
     nickname   -- player name shown on the wall
     assistInfoList[]: { uniqueId, favorRank, rankUpdateTime, ... }  -- per-student
-                  bond level. rankUpdateTime is arona's "Recorded Time": fixed when
-                  the entry was first recorded and STABLE across refreshes, so it's
-                  the cross-time (tail-merge) dedup anchor. The friend code is NOT here.
+                  bond level. rankUpdateTime is arona's "Recorded Time". The old
+                  tail uses it for deduplication, but it can change on refresh.
+                  The friend code is NOT here.
   data.extension -- bond-100 count for the queried student (the site's 百绊 N badge)
   data.lastPage  -- bool
 
@@ -46,6 +46,7 @@ PAGE_SIZE = 200       # one page covers any student's bond-100 block (max << 200
 GLOBAL_PAGE_SIZE = 50  # arona caps friends/rank at 50 records/page regardless of request
 TARGET_BOND = 100
 MAX_PAGES = 10        # safety net; a single page is the norm with size=200
+_EQUIPMENT_FIELDS = {"equipment", "equipments", "equipmentlist", "equipmentinfo", "equipmentinfolist"}
 
 
 def _fetch_page(student_id: int, page: int, token: str, timeout: int = 30) -> dict:
@@ -168,14 +169,38 @@ def _fetch_global_page(page: int, token: str, size: int = GLOBAL_PAGE_SIZE, time
     return body["data"]
 
 
-def _collect_bond100(records: list, out: list, seen: set) -> bool:
+def _equipment_ids(assist: dict, record: dict) -> tuple[str, ...]:
+    """Read explicit ServerId fields from an equipment object or list of objects.
+
+    Prefer equipment on the selected assist. The upstream layout is unverified,
+    so other objects or scalar equipment fields provide no identity evidence.
+    """
+    for container in (assist, record):
+        ids = set()
+        for field, value in container.items():
+            if field.casefold() not in _EQUIPMENT_FIELDS:
+                continue
+            items = value if isinstance(value, list) else [value]
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                for key, raw_id in item.items():
+                    if key.casefold() == "serverid" and type(raw_id) in (int, str):
+                        server_id = str(raw_id).strip().lstrip("0")
+                        if server_id.isascii() and server_id.isdecimal():
+                            ids.add(server_id)
+        if ids:
+            return tuple(sorted(ids))
+    return ()
+
+
+def _collect_bond100(records: list, out: list, seen: set, *, first_position: int | None = None) -> bool:
     """Append bond-100 records to `out` (student collapsed to primary, non-global/blank
-    dropped), deduped within a fetch by (key, studentId). Each record also carries
-    `rut` (rankUpdateTime, arona's stable "recorded time"), which the cross-time tail
-    merge dedups on instead: `key` regenerates on refresh, so it can't recognize a
-    refreshed player across two fetches, but `rut` stays fixed. Return True once a
-    record drops below bond 100 (the sorted block has ended)."""
-    for rec in records:
+    dropped), deduped within a fetch by (key, studentId). Each record carries
+    `rut` (rankUpdateTime) for the legacy tail's deduplication. Return True once a
+    record drops below bond 100 (the sorted block has ended). When requested,
+    capture each accepted row's original position and candidate equipment IDs."""
+    for offset, rec in enumerate(records):
         assists = rec.get("assistInfoList") or []
         assist = assists[0] if assists else None
         fr = assist.get("favorRank") if assist else None
@@ -196,42 +221,54 @@ def _collect_bond100(records: list, out: list, seen: set) -> bool:
         if (key, sid) in seen:
             continue
         seen.add((key, sid))
-        out.append({"key": key, "rut": rut, "serverRegion": region, "playerName": name, "studentId": sid})
+        entry = {"key": key, "rut": rut, "serverRegion": region, "playerName": name, "studentId": sid}
+        if first_position is not None:
+            entry["position"] = first_position + offset
+            entry["equipmentIds"] = _equipment_ids(assist, rec)
+        out.append(entry)
     return False
 
 
 def _recover_page(page: int, token: str, out: list, seen: set, budget_calls: int,
-                  sub_size: int = 5) -> tuple[int, int]:
+                  sub_size: int = 5, *, page_calls: dict[int, int] | None = None) -> tuple[int, int]:
     """Salvage a poisoned size-50 page. Re-fetch its exact record range at `sub_size`;
     any sub-chunk that STILL 500s is drilled at size 1, so we recover every innocent
     record and lose ONLY the genuinely-broken position(s) (the ones that 500 even
     alone). Stops if budget_calls is reached (caller then sees an incomplete result
     and won't publish). Returns (lost, calls): lost = records that 500 at size 1.
-    Positions align across sizes because the block is stably sorted by rankUpdateTime."""
+    Positions align across sizes because the block is stably sorted by rankUpdateTime.
+    If requested, also capture positions and count attempts under the original page."""
     per = GLOBAL_PAGE_SIZE // sub_size          # sub-pages covering one size-50 page
     first = (page - 1) * per + 1
     lost = calls = 0
+    attempts = 0
     for q in range(first, first + per):
         if calls >= budget_calls:
             break
+        attempts += 1
+        lo = (q - 1) * sub_size + 1
         try:
             data = _fetch_global_page(q, token, size=sub_size)
             calls += 1
         except Exception:  # noqa: BLE001 - poisoned chunk; drill it at size 1
             calls += 1
-            lo = (q - 1) * sub_size + 1
             for pos in range(lo, lo + sub_size):
                 if calls >= budget_calls:
                     break
+                attempts += 1
                 try:
                     d1 = _fetch_global_page(pos, token, size=1)
                     calls += 1
-                    _collect_bond100(d1.get("records") or [], out, seen)
+                    _collect_bond100(d1.get("records") or [], out, seen,
+                                     first_position=pos if page_calls is not None else None)
                 except Exception:  # noqa: BLE001 - the genuinely broken record
                     calls += 1
                     lost += 1
             continue
-        _collect_bond100(data.get("records") or [], out, seen)
+        _collect_bond100(data.get("records") or [], out, seen,
+                         first_position=lo if page_calls is not None else None)
+    if page_calls is not None:
+        page_calls[page] += attempts
     return lost, calls
 
 
@@ -243,9 +280,10 @@ def fetch_all_bond100(token: str | None = None, max_calls: int = 200, recover_si
     nothing unless the result is `complete`.
 
     Returns a dict:
-      records   = [{key, rut, serverRegion, playerName, studentId}] bond-100 only.
+      records   = [{key, rut, serverRegion, playerName, studentId, position, equipmentIds}].
       extension = arona's reported bond-100 count (page 1).
       calls     = arona requests issued.
+      page_calls = request attempts per size-50 page, including its recovery calls.
       lost      = records that 500 even at size 1 (the genuinely broken records;
                   innocents in a poisoned chunk are drilled out and recovered).
       poisoned  = the size-50 pages that 500'd.
@@ -264,16 +302,18 @@ def fetch_all_bond100(token: str | None = None, max_calls: int = 200, recover_si
     # Page 1 gives extension; if it fails the endpoint is down -> raise.
     data = _fetch_global_page(1, token)
     calls = 1
+    page_calls = {1: 1}
     extension = data.get("extension") or 0
     needed = -(-extension // GLOBAL_PAGE_SIZE) if extension else 1   # ceil(extension/50)
     if needed > max_calls:
-        return {"records": out, "extension": extension, "calls": calls,
+        return {"records": out, "extension": extension, "calls": calls, "page_calls": page_calls,
                 "lost": 0, "poisoned": [], "complete": False}
 
     poisoned: list = []
-    dipped = _collect_bond100(data.get("records") or [], out, seen)
+    dipped = _collect_bond100(data.get("records") or [], out, seen, first_position=1)
     page = 2
     while not dipped and page <= needed + 2 and calls < max_calls:  # +2 slack for the boundary
+        page_calls[page] = 1
         try:
             data = _fetch_global_page(page, token)
         except Exception:  # noqa: BLE001 - a poisoned page; note it, recover it below
@@ -282,7 +322,8 @@ def fetch_all_bond100(token: str | None = None, max_calls: int = 200, recover_si
             page += 1
             continue
         calls += 1
-        dipped = _collect_bond100(data.get("records") or [], out, seen)
+        dipped = _collect_bond100(data.get("records") or [], out, seen,
+                                  first_position=(page - 1) * GLOBAL_PAGE_SIZE + 1)
         page += 1
 
     # Recovery pass: salvage each poisoned page (size sub -> size 1). Bounded by the
@@ -293,11 +334,11 @@ def fetch_all_bond100(token: str | None = None, max_calls: int = 200, recover_si
     for p in poisoned:
         if calls >= max_calls:
             break
-        pl, pc = _recover_page(p, token, out, seen, max_calls - calls, recover_size)
+        pl, pc = _recover_page(p, token, out, seen, max_calls - calls, recover_size, page_calls=page_calls)
         lost += pl
         calls += pc
 
-    return {"records": out, "extension": extension, "calls": calls,
+    return {"records": out, "extension": extension, "calls": calls, "page_calls": page_calls,
             "lost": lost, "poisoned": poisoned, "complete": len(out) + lost == extension}
 
 
@@ -307,8 +348,7 @@ def fetch_tail(stored_extension: int, new_extension: int, token: str,
     the newest rankUpdateTime, so they sit at the TAIL (positions stored+1..new). We
     re-fetch from the page holding stored+1 through the page holding `new`, recovering
     any poisoned tail page. Returns (records, calls, lost); the caller merges records
-    into the store deduped by rankUpdateTime (`rut`), which survives the refreshes that
-    the overlap region is full of (a refresher keeps its rut but gets a new key)."""
+    into the store deduped by rankUpdateTime (`rut`), which can change on refresh."""
     out: list = []
     seen: set = set()
     lost = calls = 0

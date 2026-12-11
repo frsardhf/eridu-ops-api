@@ -10,6 +10,7 @@ from rank_client import GLOBAL_PAGE_SIZE
 
 TAIL_PAGES = 3
 BASELINE_KEY = "tail_shadow_baseline"
+ROLLING_KEY = "tail_shadow_rolling"
 
 
 def _fingerprint(*parts) -> str:
@@ -56,6 +57,43 @@ def _compare(previous: list, current: list) -> tuple[list, dict, dict]:
     return resolved, changes, stats
 
 
+def _apply_tail(previous: list, tail: list) -> list:
+    """Apply identifiable additions and renames. An unsampled row stays in the roster."""
+    _, changes, _ = _compare(previous, tail)
+    updates = {identity: roster for events in changes.values() for identity, roster in events}
+    entries = [(updates.pop(identity, roster), identity) for roster, identity in previous]
+    entries.extend(sorted((roster, identity) for identity, roster in updates.items()))
+    return entries
+
+
+def _roster_index(entries: list) -> tuple[dict[str, str], Counter, set[str]]:
+    counts = Counter(identity for _, identity in entries if identity)
+    known = {identity: roster for roster, identity in entries if counts[identity] == 1}
+    unresolved = {roster for roster, identity in entries if identity not in known}
+    return known, counts, unresolved
+
+
+def _rolling_drift(rolling: list, full: list) -> dict[str, int]:
+    shadow_names, shadow_ids, shadow_unresolved = _roster_index(rolling)
+    full_names, full_ids, full_unresolved = _roster_index(full)
+    return {
+        "rolling_entries": len(rolling),
+        "rolling_unresolved": len(rolling) - len(shadow_names),
+        "rolling_missed_additions": sum(
+            identity not in shadow_ids and roster not in shadow_unresolved
+            for identity, roster in full_names.items()
+        ),
+        "rolling_stale_names": sum(
+            shadow_names[identity] != full_names[identity]
+            for identity in shadow_names.keys() & full_names.keys()
+        ),
+        "rolling_removal_candidates": sum(
+            identity not in full_ids and roster not in full_unresolved
+            for identity, roster in shadow_names.items()
+        ),
+    }
+
+
 def _replay(result: dict, report: dict) -> None:
     if not result["complete"] or result["lost"]:
         report.update(status="skipped", reason="incomplete" if not result["complete"] else "lost_records")
@@ -85,11 +123,15 @@ def _replay(result: dict, report: dict) -> None:
 
     with closing(get_connection()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT value FROM bond100_meta WHERE key = ?", (BASELINE_KEY,)).fetchone()
-        if row is None:
+        saved = {
+            row["key"]: json.loads(row["value"])
+            for row in conn.execute("SELECT key, value FROM bond100_meta WHERE key IN (?, ?)",
+                                    (BASELINE_KEY, ROLLING_KEY))
+        }
+        previous = saved.get(BASELINE_KEY)
+        if previous is None:
             report.update(status="baseline")
         else:
-            previous = json.loads(row["value"])
             current, full_changes, full_stats = _compare(previous, current)
             _, tail_changes, tail_stats = _compare(previous, tail)
             report.update(status="compared", previous_entries=len(previous),
@@ -102,10 +144,24 @@ def _replay(result: dict, report: dict) -> None:
                 report[f"missed_{kind}"] = len(full - seen)
                 report[f"unexpected_tail_{kind}"] = len(seen - full)
 
-        conn.execute(
+        rolling = saved.get(ROLLING_KEY)
+        if rolling is None and previous is None:
+            rolling = {"entries": current, "runs": 0}
+            report.update(rolling_status="baseline")
+        else:
+            if rolling is None:
+                rolling = {"entries": previous, "runs": 0}
+            rolling["entries"] = _apply_tail(rolling["entries"], tail)
+            rolling["runs"] += 1
+            report.update(rolling_status="compared")
+
+        report.update(rolling_runs=rolling["runs"])
+        report.update(_rolling_drift(rolling["entries"], current))
+        conn.executemany(
             "INSERT INTO bond100_meta (key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (BASELINE_KEY, json.dumps(current, separators=(",", ":"))),
+            ((key, json.dumps(value, separators=(",", ":")))
+             for key, value in ((BASELINE_KEY, current), (ROLLING_KEY, rolling))),
         )
 
 

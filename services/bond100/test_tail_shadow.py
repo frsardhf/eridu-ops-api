@@ -117,21 +117,92 @@ class TailShadowTest(unittest.TestCase):
         self.assertEqual(compared["full_additions"], 0)
         self.assertEqual(compared["full_renames"], 0)
 
+    def test_rolling_replay_preserves_misses_until_records_reach_tail(self):
+        baseline = self.run_and_read_log(tail_shadow.log_replay, snapshot())
+        self.assertEqual(baseline["rolling_status"], "baseline")
+        self.assertEqual(baseline["rolling_runs"], 0)
+        self.assertEqual(baseline["rolling_entries"], 250)
+
+        changed = snapshot(version=2)
+        records = changed["records"]
+        records[54]["playerName"] = "Renamed outside tail"
+        records[55].update(
+            serverRegion="global_na", playerName="Added outside tail", equipmentIds=("1056",)
+        )
+
+        first = self.run_and_read_log(tail_shadow.log_replay, changed)
+        repeated = self.run_and_read_log(tail_shadow.log_replay, changed)
+        self.assertEqual(repeated["full_additions"], 0)
+        self.assertEqual(repeated["full_renames"], 0)
+        for run, report in enumerate((first, repeated), start=1):
+            self.assertEqual(report["rolling_status"], "compared")
+            self.assertEqual(report["rolling_runs"], run)
+            self.assertEqual(report["rolling_missed_additions"], 1)
+            self.assertEqual(report["rolling_stale_names"], 1)
+            self.assertEqual(report["rolling_removal_candidates"], 1)
+            self.assertEqual(report["rolling_entries"], 250)
+
+        for old_index, new_index in ((54, 203), (55, 204)):
+            records[old_index], records[new_index] = records[new_index], records[old_index]
+            records[old_index]["position"] = old_index + 1
+            records[new_index]["position"] = new_index + 1
+
+        caught_up = self.run_and_read_log(tail_shadow.log_replay, changed)
+        self.assertEqual(caught_up["rolling_runs"], 3)
+        self.assertEqual(caught_up["rolling_missed_additions"], 0)
+        self.assertEqual(caught_up["rolling_stale_names"], 0)
+        self.assertEqual(caught_up["rolling_removal_candidates"], 1)
+        self.assertEqual(caught_up["rolling_entries"], 251)
+
+    def test_rolling_replay_seeds_from_existing_pairwise_baseline(self):
+        self.run_and_read_log(tail_shadow.log_replay, snapshot())
+        with contextlib.closing(db.get_connection()) as conn:
+            conn.execute("DELETE FROM bond100_meta WHERE key = ?", (tail_shadow.ROLLING_KEY,))
+            conn.commit()
+
+        new = snapshot(version=2)
+        new["records"][54]["playerName"] = "Renamed before rollout"
+
+        compared = self.run_and_read_log(tail_shadow.log_replay, new)
+        self.assertEqual(compared["status"], "compared")
+        self.assertEqual(compared["rolling_status"], "compared")
+        self.assertEqual(compared["rolling_runs"], 1)
+        self.assertEqual(compared["rolling_stale_names"], 1)
+
+    def test_rolling_removal_candidates_respect_matching_unresolved_rosters(self):
+        self.run_and_read_log(tail_shadow.log_replay, snapshot())
+        new = snapshot(version=2)
+        new["records"][54]["equipmentIds"] = ()
+        new["records"][55]["equipmentIds"] = new["records"][56]["equipmentIds"]
+
+        compared = self.run_and_read_log(tail_shadow.log_replay, new)
+
+        self.assertEqual(compared["full_carried_ids"], 1)
+        self.assertEqual(compared["full_duplicate_ids"], 1)
+        self.assertEqual(compared["rolling_removal_candidates"], 0)
+        self.assertEqual(compared["rolling_entries"], 250)
+
     def test_incomplete_and_lossy_runs_do_not_replace_baseline(self):
         old = snapshot()
         new = snapshot(version=2)
         new["records"][204]["playerName"] = "Renamed"
         self.run_and_read_log(tail_shadow.log_replay, old)
 
-        for unusable in ({**new, "complete": False}, {**new, "lost": 1}):
-            skipped = self.run_and_read_log(tail_shadow.log_replay, unusable)
-            self.assertEqual(skipped["status"], "skipped")
-            self.assertTrue(skipped["reason"])
+        with contextlib.closing(db.get_connection()) as conn:
+            query = "SELECT value FROM bond100_meta WHERE key = ?"
+            key = (tail_shadow.ROLLING_KEY,)
+            old_rolling = conn.execute(query, key).fetchone()["value"]
+            for unusable in ({**new, "complete": False}, {**new, "lost": 1}):
+                skipped = self.run_and_read_log(tail_shadow.log_replay, unusable)
+                self.assertEqual(skipped["status"], "skipped")
+                self.assertTrue(skipped["reason"])
+                self.assertEqual(conn.execute(query, key).fetchone()["value"], old_rolling)
 
         compared = self.run_and_read_log(tail_shadow.log_replay, new)
         self.assertEqual(compared["status"], "compared")
         self.assertEqual(compared["full_renames"], 1)
         self.assertEqual(compared["missed_renames"], 0)
+        self.assertEqual(compared["rolling_runs"], 1)
 
     def test_global_run_replays_without_repeating_rank_requests(self):
         records = [

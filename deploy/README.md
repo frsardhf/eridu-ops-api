@@ -142,8 +142,25 @@ Each published global sweep also replays a hypothetical scan of the last three
 50-entry pages using that run's responses. The first complete, loss-free sweep
 saves a private fingerprint baseline. Later runs report equipment ID coverage,
 candidate additions and renames a tail scan would miss, and duplicate or
-unresolved identities. Each comparison starts from the previous complete,
-loss-free sweep. The full sweep remains the source for publication.
+unresolved identities against the previous complete, loss-free sweep.
+
+The replay also keeps a separate rolling roster in SQLite. It starts from the
+last saved complete sweep, or seeds from the current sweep on a new database.
+Each replay applies identifiable additions and renames from the sampled pages to
+that roster. The full sweep remains the source for publication and provides the
+reference for measuring outstanding differences each day:
+
+- `rolling_missed_additions` counts identifiable entries absent from the rolling
+  roster. `rolling_stale_names` counts shared identities with different names.
+- `rolling_removal_candidates` counts rolling identities absent from the full
+  reference. A changed or missing equipment ID can also account for an absence.
+  Unresolved rows with the same visible roster fingerprint are excluded from
+  these absence counts.
+- `rolling_runs`, `rolling_entries`, and `rolling_unresolved` describe the
+  candidate roster and how many successful tail steps it has accumulated.
+
+Each count describes the latest comparison. Incomplete or loss-bearing sweeps
+skip the replay and preserve both baselines for the next complete run.
 
 The journal's `tail shadow:` JSON line reports `actual_calls` (the full sweep's
 request attempts), `quota_calls` (the ledger charge), `replay_calls` (the estimated

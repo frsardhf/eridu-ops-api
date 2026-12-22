@@ -1,9 +1,7 @@
 """Read queries for the public Bond 100 endpoints.
 
-Bridge model: arona is the single source of truth. wall_store.assemble_wall()
-caches the aggregated wall + per-student entries as JSON blobs in bond100_meta
-(rebuilt from bond100_student_rank), and these two readers serve them. Nothing
-about players is stored locally.
+Only read the public projections in bond100_meta. Private account IDs remain
+in bond100_student_rank and never belong in these responses.
 """
 import json
 
@@ -21,9 +19,7 @@ def _meta(conn, keys: tuple[str, ...]) -> dict[str, str]:
 def get_summary() -> dict:
     """{ total, snapshotDate?, students: [{ studentId, count, byServer, fetchedAt }] }.
 
-    fetchedAt is per-student: with the rolling /rank sweep each student refreshes
-    on its own cadence, so the wall can show per-tile freshness rather than one
-    global snapshot. snapshotDate is kept as the wall-wide 'as of' fallback."""
+    fetchedAt tracks membership changes; snapshotDate tracks the last bulk publication."""
     conn = get_connection()
     try:
         m = _meta(conn, ("wall_summary", "snapshot_date"))

@@ -1,78 +1,105 @@
-"""_info baseline sync: pull arona's rank_by_max_favor_user_info into the store.
-
-The _info endpoint is one call for every student, but a DELAYED cache (it froze
-for 3+ weeks in the 2026-06 incident), so it's now the BASELINE, not the master:
-this sync writes its aggregate as source='info' rows in bond100_student_rank and
-reassembles the wall. The live /rank sweep (sweep_rank.py) overwrites those rows
-student-by-student, and write_info_rows NEVER clobbers a fresher 'rank' row, so a
-re-sync can't undo the sweep's real-time data.
-
-    python3 sync_arona.py --from-file userinfo_full_s9.json   # local, no network
-    ARONA_TOKEN='<email>:<token>' python3 sync_arona.py        # live fetch
-    python3 sync_arona.py --dry-run                            # report, write nothing
-    python3 sync_arona.py --server 8                           # raw per-student counts for ONE server (cross-check vs arona.icu)
-
-The endpoint's `server` param is ignored (it always returns the full cross-server
-cache), so we request once and filter to the five global servers ourselves.
-
-Post-cutover its systemd timer is disabled (the sweep owns the wall); this stays
-as a manual re-seed / diagnostic tool.
-"""
+"""Validate and publish one complete Arona bulk response, or preview it offline."""
 import argparse
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import date, datetime
 import json
 import os
-import sys
 import urllib.request
-from datetime import date
+from zoneinfo import ZoneInfo
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import budget  # noqa: E402
-import wall_store  # noqa: E402
-from db import DB_PATH, GLOBAL_SERVER_IDS, get_connection, init_db, primary_student_id  # noqa: E402
+import budget
+import wall_store
+from db import DB_PATH, GLOBAL_SERVER_IDS, get_connection, init_db, primary_student_id
 
 API_URL = "https://api.arona.icu/api/friends/rank_by_max_favor_user_info"
 GLOBAL_SERVERS = {v: k for k, v in GLOBAL_SERVER_IDS.items()}
 
 
-def fetch_live() -> dict:
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def fetch_live(conn) -> dict:
     token = os.environ.get("ARONA_TOKEN")
     if not token:
-        sys.exit("ARONA_TOKEN env var required for a live fetch")
+        raise ValueError("ARONA_TOKEN required")
     req = urllib.request.Request(
-        API_URL,
-        data=json.dumps({"server": 4}).encode(),
+        API_URL, data=b"{}",
         headers={"Content-Type": "application/json", "Authorization": f"ba-token {token}"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.loads(r.read().decode("utf-8"))
+    # Charge even rejected responses/timeouts, independently of the publication.
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not budget.refresh_allowed(conn):
+            raise ValueError("Arona call budget exhausted")
+        budget.record_call(conn, "info")
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=90) as response:
+        return json.load(response)
 
 
-def aggregate(data: list) -> tuple[dict, dict]:
-    """(wall_summary, entries_by_student). Global servers only; one player
-    contributes to each student in its studentIds list."""
-    counts: dict[int, dict[str, int]] = {}
-    entries: dict[int, list] = {}
-    for p in data:
-        region = GLOBAL_SERVERS.get(p.get("server"))
+def aggregate(data: list) -> dict[int, list[dict]]:
+    entries = defaultdict(list)
+    seen = set()
+    regions = set()
+    for player in data:
+        if not isinstance(player, dict) or type(player.get("server")) is not int:
+            raise ValueError("invalid server record")
+        region = GLOBAL_SERVERS.get(player["server"])
         if region is None:
             continue
-        nick = (p.get("nickname") or "").strip()
-        if not nick:
-            continue
-        for sid in (p.get("studentIds") or []):
-            sid = primary_student_id(sid)
-            counts.setdefault(sid, {}).setdefault(region, 0)
-            counts[sid][region] += 1
-            entries.setdefault(sid, []).append({"serverRegion": region, "playerName": nick})
+        raw_id = player.get("accountId")
+        name = player.get("nickname")
+        students = player.get("studentIds")
+        if type(raw_id) not in (int, str) or not str(raw_id).strip() or str(raw_id).strip() == "0":
+            raise ValueError("invalid Global account ID")
+        account = str(raw_id).strip()
+        if (region, account) in seen:
+            raise ValueError("duplicate Global account ID")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("blank Global nickname")
+        if not isinstance(students, list) or not students:
+            raise ValueError("missing Global student list")
+        seen.add((region, account))
+        regions.add(region)
+        unique = set()
+        for sid in students:
+            if type(sid) not in (str, int) or not str(sid).isdecimal() or int(sid) <= 0:
+                raise ValueError("invalid Global student ID")
+            unique.add(primary_student_id(int(sid)))
+        for sid in sorted(unique):
+            entries[sid].append({"serverRegion": region, "playerName": name.strip(),
+                                 "accountId": account})
+    if regions != set(GLOBAL_SERVERS.values()):
+        raise ValueError("incomplete Global region coverage")
+    return dict(entries)
 
-    students = sorted(
-        ({"studentId": s, "count": sum(by.values()), "byServer": by} for s, by in counts.items()),
-        key=lambda x: (-x["count"], x["studentId"]),
-    )
-    summary = {"total": sum(s["count"] for s in students), "students": students}
-    entries_json = {str(k): v for k, v in entries.items()}
-    return summary, entries_json
+
+def validate_coverage(previous, incoming):
+    # A syntactically valid response can still be a stale or truncated cache.
+    # Check each region separately so growth elsewhere cannot mask a large loss.
+    before = Counter(e["serverRegion"] for row in previous for e in row["entries"])
+    after = Counter(e["serverRegion"] for group in incoming.values() for e in group)
+    for region, count in before.items():
+        if count - after[region] > max(2, count // 10):
+            raise ValueError(f"unexpected drop in {region}: {count} to {after[region]}")
+    if len(previous) - len(incoming) > max(1, len(previous) // 10):
+        raise ValueError("unexpected drop in student coverage")
+
+
+def publish(conn, data, snapshot_date, dry_run=False):
+    incoming = aggregate(data)
+    with conn:
+        conn.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
+        previous = wall_store.read_all_students(conn)
+        validate_coverage(previous, incoming)
+        summary, players, kept = wall_store.replace_bulk(
+            conn, previous, incoming, snapshot_date, dry_run=dry_run)
+    print(f"{'preview' if dry_run else 'published'}: total={summary['total']} "
+          f"students={len(incoming)} accounts={len(players)} unchanged={kept} "
+          f"snapshot={snapshot_date}")
 
 
 def inspect_server(data: list, server: int, student: int | None = None) -> None:
@@ -109,65 +136,31 @@ def inspect_server(data: list, server: int, student: int | None = None) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Refresh the Bond 100 _info baseline rows from arona's user-info endpoint.")
-    ap.add_argument("--from-file", help="Read a saved userinfo dump instead of fetching (no network).")
-    ap.add_argument("--snapshot-date", default=date.today().isoformat(),
-                    help="fetched_at stamped on the _info baseline rows (YYYY-MM-DD).")
-    ap.add_argument("--dry-run", action="store_true",
-                    help="Fetch + aggregate + report what would change, but write nothing.")
-    ap.add_argument("--server", type=int,
-                    help="Diagnostic: print raw per-student bond-100 counts for ONE server id "
-                         "(e.g. 8 = global_asia) straight from arona, no aggregation/collapsing. "
-                         "Writes nothing. Pair with --student to list that student's player names.")
-    ap.add_argument("--student", type=int,
-                    help="With --server, list the player names at bond 100 for this student id.")
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--from-file", help="Replay a saved full response without a network call")
+    ap.add_argument("--snapshot-date", type=date.fromisoformat, help="Date of an offline snapshot")
+    ap.add_argument("--dry-run", action="store_true", help="Validate without publishing")
+    ap.add_argument("--server", type=int, help="Inspect raw counts without publishing")
+    ap.add_argument("--student", type=int, help="With --server: show names for a student")
     args = ap.parse_args()
-
-    if args.from_file:
-        with open(args.from_file, encoding="utf-8") as f:
-            d = json.load(f)
-    else:
-        d = fetch_live()
-
-    if d.get("code") != 200 or not isinstance(d.get("data"), list):
-        sys.exit(f"unexpected response: code={d.get('code')} message={d.get('message')!r}")
-
-    if args.server is not None:
-        inspect_server(d["data"], args.server, args.student)
-        return
-
-    summary, entries = aggregate(d["data"])
-    counts = {s["studentId"]: s["count"] for s in summary["students"]}
-    fetched = (f"total={summary['total']} students={len(summary['students'])} "
-               f"entry_lists={len(entries)}")
-    # Always state which cache file this run reads/writes. Outside systemd,
-    # BOND100_DB_PATH is unset and this falls back to the dev data/ DB.
-    print(f"cache db: {DB_PATH}")
-
+    if args.snapshot_date and not args.from_file:
+        ap.error("--snapshot-date requires --from-file")
     init_db()
-    conn = get_connection()
-    try:
-        # A live fetch spent one arona call (even on a dry-run); record it.
-        if not args.from_file:
-            budget.record_call(conn, "info")
-        rank_held = conn.execute(
-            "SELECT COUNT(*) AS c FROM bond100_student_rank WHERE source = 'rank'"
-        ).fetchone()["c"]
-
-        if args.dry_run:
-            print(f"[dry-run] fetched: {fetched}")
-            print(f"[dry-run] would refresh {len(entries) - min(rank_held, len(entries))}+ "
-                  f"info rows; {rank_held} fresher /rank rows kept untouched. Writes nothing.")
+    print(f"cache db: {DB_PATH}")
+    with closing(get_connection()) as conn:
+        if args.from_file:
+            with open(args.from_file, encoding="utf-8") as f:
+                response = json.load(f)
+        else:
+            response = fetch_live(conn)
+        if (not isinstance(response, dict) or response.get("code") != 200
+                or not isinstance(response.get("data"), list)):
+            raise ValueError("invalid Arona bulk response")
+        if args.server is not None:
+            inspect_server(response["data"], args.server, args.student)
             return
-
-        written = wall_store.write_info_rows(conn, entries, counts, args.snapshot_date)
-        conn.commit()
-    finally:
-        conn.close()
-
-    pub, _ = wall_store.assemble_wall()
-    print(f"synced _info baseline: {fetched}; refreshed {written} info rows "
-          f"({rank_held} /rank rows kept); published wall total={pub['total']}")
+        day = args.snapshot_date or datetime.now(ZoneInfo("Asia/Jakarta")).date()
+        publish(conn, response["data"], day.isoformat(), args.dry_run)
 
 
 if __name__ == "__main__":

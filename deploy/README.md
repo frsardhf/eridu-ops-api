@@ -63,7 +63,7 @@ echo 'ARONA_TOKEN=<email>:<token>' >> /opt/eridu-ops-api/.env
 ```bash
 # First run seeds the wall AND binds the token to this VPS's static IP.
 systemctl start eridu-bond100-sync.service
-journalctl -u eridu-bond100-sync.service -n 20      # expect: synced: total=… students=…
+journalctl -u eridu-bond100-sync.service -n 20      # expect: published: total=... students=...
 # The timer (installed by setup.sh) then refreshes daily.
 systemctl list-timers eridu-bond100-sync.timer
 ```
@@ -71,65 +71,51 @@ systemctl list-timers eridu-bond100-sync.timer
 Local testing never needs the token: `python sync_arona.py --from-file <dump>`
 replays a saved response with no network call.
 
-### If the wall looks frozen
+### Bulk cutover and recovery
 
-The sync only rewrites the cache (and `snapshot_date`) when arona's wall
-actually changed; an identical payload logs `unchanged: ...; snapshot stays
-<date>` instead, so the frontend's snapshot date tracks real changes. arona's
-upstream ranking cache has frozen for a week+ before (2026-06 incident: a
-crash in their cache processor), so a stuck wall usually means arona is stuck,
-not our timer. To inspect what a sync would do without writing (costs one
-arona request):
+The only scheduled Hall job is `eridu-bond100-sync.timer` at **15:30 Asia/Jakarta**.
+It sends one POST with `{}` and filters servers 5 through 9. Private student rows
+use (region, account ID); public responses contain no IDs for player accounts.
+A rename updates the display name but not a student's membership date. On the
+first migration from rank rows only, dates are compared by region and name.
+The wall-wide snapshot date advances on every successful bulk publication.
+
+For an existing VPS, back up SQLite first and check neither job is running.
+Install both sync units and restrict the Hall cache to the service user:
+
+```bash
+cd /opt/eridu-ops-api
+install -m 644 deploy/eridu-bond100-sync.{service,timer} /etc/systemd/system/
+chmod 600 var/bond100.sqlite
+systemctl daemon-reload
+systemctl disable --now eridu-bond100-sweep.timer
+systemctl enable --now eridu-bond100-sync.timer
+TZ=Asia/Jakarta systemctl list-timers --all 'eridu-bond100-*'
+```
+
+The timer is persistent, so check the journal for a catch-up run before
+starting another one manually. Every live attempt (even a dry run) counts.
+The previous snapshot remains available on transport failure, invalid accounts,
+missing regions, or a suspicious membership/coverage drop. The guard rejects
+losses over 10% within any region (minimum allowance two memberships), or
+over 10% of students (minimum allowance one). Investigate before retrying;
+there is no automatic fallback to the expensive sweep.
 
 ```bash
 cd /opt/eridu-ops-api/services/bond100
+sudo -u eridu env BOND100_DB_PATH=/opt/eridu-ops-api/var/bond100.sqlite .venv/bin/python wall_store.py --verify
 sudo -u eridu bash -c 'set -a; source /opt/eridu-ops-api/.env; BOND100_DB_PATH=/opt/eridu-ops-api/var/bond100.sqlite; set +a; .venv/bin/python sync_arona.py --dry-run'
 ```
 
-`BOND100_DB_PATH` is required: it lives in the systemd unit, not `.env`, so a
-plain shell run falls back to the dev `data/bond100.sqlite` and compares against
-the wrong (usually empty) cache, which makes every dry-run report "wall changed"
-no matter what arona returns. The sync now prints `cache db: <path>` so you can
-confirm it's pointed at `var/bond100.sqlite`.
+### Manual /rank rollback only
 
-To pause ingestion entirely (e.g. arona warns their data is dirty until a
-cleanup lands): `systemctl disable --now eridu-bond100-sync.timer`; re-enable
-later with `systemctl enable --now eridu-bond100-sync.timer`.
-
-### Daily /rank refresh (global fetch; tail is debug-only)
-
-`friends/rank` queried **without** a `studentId` (server=4) returns the whole
-global ranking sorted bond-descending. The **`--global`** full fetch is the
-scheduled daily job:
-
-- **`--global`** (the scheduled daily job): pages the entire top bond-100 block,
-  aggregates per student, and **atomically** replaces + publishes the wall.
-  ~`ceil(bond100/50)` pages (~33 at 1600 bond-100) + recovery, under `SWEEP_LIMIT`.
-  Rebuilds from arona's ground truth every run, so there is no accumulated drift.
-  Uses `--force`: the daily rebuild must run, but the shared 20h budget window can be
-  spent by manual `--force` runs or a submission spike beforehand (that zeroed the
-  gate and skipped the Jul 09 run with "sweep budget left was 0", leaving the wall a
-  day stale). arona's ~60/day is soft (200+ observed) and `--global` is only ~48
-  calls, so forcing past our gate is safe; the calls are still logged, so the
-  user-facing `/refresh` path still sees accurate usage.
-  Per-student `fetched_at` is preserved when that student's (server, name) roster
-  is unchanged, so the FE's per-student freshness reflects real roster changes, not
-  the daily rebuild (only students who actually gained/lost/renamed a player restamp
-  to today; `key`/`rut` churn is ignored on purpose).
-
-**Why not an incremental `--tail`?** We tried it and retired it. An append-only
-tail needs a per-record id that's stable across a player refresh, and arona has
-none: it regenerates **both** the record `key` AND `rankUpdateTime` on every
-refresh (key changes instantly -> a key-dedup over-counted ~30/run; rut changes
-with jitter -> a rut-dedup drifted slower but still accumulated dupes, e.g. one
-player's rut moved 365ms across a refresh). Separately, a tail can't see
-**removals** (an unregistered player sits mid-list, never re-fetched), and a
-shrink hidden inside a larger growth (`+9 join / -8 leave = +1 net`) never trips
-the shrink guard, so ghosts accumulate. `--global`'s atomic rebuild sidesteps
-both. `--tail` (+ `--tail --dry-run`) is kept as a manual debug tool. The
-September 30 VPS probe found equipment `ServerId` promising for matching
-entries when present. The daily replay below measures which changes a bounded
-scan would discover.
+If bulk data is suspect, stop the sync timer and check the budget first.
+`systemctl start eridu-bond100-sweep.service` explicitly replaces the cache
+using the full ranking (roughly one call per 50 memberships, plus recovery).
+It forces past the local sweep gate. This loses private account identity until
+the next bulk sync, so same-name players may merge. Do not schedule both jobs.
+The retired tail algorithm cannot reliably track removals or renames. Its
+cursor is cleared on bulk publication.
 
 The recovery (both paths): arona's `/rank` 500s ("服务器内部错误") on pages holding
 certain broken student records (same ids that 500 per-student, e.g. Rio Armed
@@ -147,8 +133,7 @@ unresolved identities against the previous complete, loss-free sweep.
 The replay also keeps a separate rolling roster in SQLite. It starts from the
 last saved complete sweep, or seeds from the current sweep on a new database.
 Each replay applies identifiable additions and renames from the sampled pages to
-that roster. The full sweep remains the source for publication and provides the
-reference for measuring outstanding differences each day:
+that roster. The full sweep is the reference for that replay only:
 
 - `rolling_missed_additions` counts identifiable entries absent from the rolling
   roster. `rolling_stale_names` counts shared identities with different names.
@@ -165,55 +150,12 @@ skip the replay and preserve both baselines for the next complete run.
 The journal's `tail shadow:` JSON line reports `actual_calls` (the full sweep's
 request attempts), `quota_calls` (the ledger charge), `replay_calls` (the estimated
 tail cost, including a page-one count probe and recovery in the sampled pages),
-and `extra_calls` (zero). Check these logs after the regular timer runs.
-`--tail --dry-run` sends live Arona requests and serves a separate diagnostic
-purpose.
-
-```bash
-cd /opt/eridu-ops-api/services/bond100
-# the scheduled daily job, run manually (atomic full rebuild + publish):
-sudo -u eridu bash -c 'set -a; source /opt/eridu-ops-api/.env; BOND100_DB_PATH=/opt/eridu-ops-api/var/bond100.sqlite; set +a; .venv/bin/python sweep_rank.py --global'
-# --force bypasses OUR budget gate (not arona's) for an off-window manual run.
-# DEBUG ONLY (not scheduled): the retired incremental tail + its non-mutating preview.
-sudo -u eridu bash -c 'set -a; source /opt/eridu-ops-api/.env; BOND100_DB_PATH=/opt/eridu-ops-api/var/bond100.sqlite; set +a; .venv/bin/python sweep_rank.py --tail --dry-run --force'
-# pinpoint the broken record on a poisoned page (~15 calls):
-sudo -u eridu bash -c 'set -a; source /opt/eridu-ops-api/.env; BOND100_DB_PATH=/opt/eridu-ops-api/var/bond100.sqlite; set +a; .venv/bin/python sweep_rank.py --diagnose-page 16'
-# read-only report (no arona calls); and per-student debug via the old endpoint:
-sudo -u eridu bash -c 'BOND100_DB_PATH=/opt/eridu-ops-api/var/bond100.sqlite python3 sweep_rank.py --report --limit 60'
-```
-
-The older per-student roster sweep (`sweep_rank.py` with no flag, plus
-`--limit`/`--student`/`--dry-run`) is kept for debugging but is no longer scheduled.
-
-#### Cutover (one-time): make the rolling sweep the wall's source
-
-The wall used to come straight from the `_info` sync; the sweep now owns it. To
-flip a VPS that's still serving the old `_info` blob:
-
-```bash
-cd /opt/eridu-ops-api/services/bond100
-# 1) publish the current table (208 seeded + any swept rows) to the served wall
-sudo -u eridu bash -c 'BOND100_DB_PATH=/opt/eridu-ops-api/var/bond100.sqlite python3 wall_store.py --commit'
-# 2) start the daily rolling refresh
-systemctl enable --now eridu-bond100-sweep.timer
-# 3) retire the _info sync timer. _info is frozen + superseded by the sweep, and
-#    re-stamping its stale data daily would misrepresent the wall's freshness.
-systemctl disable --now eridu-bond100-sync.timer
-```
-
-After this the wall is published by the sweep's assembly. `sync_arona.py` now
-also writes through the per-student table (source='info') and reassembles, never
-clobbering a fresher `/rank` row, so it's safe to run manually as a re-seed /
-diagnostic tool. Its timer stays off unless arona's `_info` cache un-freezes (a
-fast one-call baseline for all students); re-enable it then.
+and `extra_calls` (zero). Replay runs only with a manually published global sweep.
 
 ### arona call budget (shared)
 
-Every path that hits arona, `/refresh` submissions, the `/rank` sweep, and the
-`_info` sync, shares arona's ~60/day token via one ledger (`bond100_api_log`).
-`budget.py` holds a `CEILING` of 80 (arona's ~60/day is soft, with 200+/day
-observed and no errors) and reserves `REFRESH_RESERVE` (10) for user submissions,
-so the sweep self-limits to `SWEEP_LIMIT` (70) and can never starve "add me".
+The bulk sync and submissions share the local 80-call ceiling over 20 hours.
+The 10-call reserve applies to non-forced manual rank sweeps only.
 Check current usage:
 
 ```bash

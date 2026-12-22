@@ -7,7 +7,7 @@ ssh root@109.123.250.18
 Three services behind one nginx (see [README.md](README.md)):
 
 - **eridu-parser** — inventory screenshot parser (gunicorn `127.0.0.1:5001`)
-- **eridu-bond100** — Bond 100 Hall API + daily arona sweep (gunicorn `127.0.0.1:5002`)
+- **eridu-bond100** — Bond 100 Hall API + daily bulk sync (gunicorn `127.0.0.1:5002`)
 - **eridu-feedback** — anonymous submission API + private review page (gunicorn `127.0.0.1:5003`)
 
 ## Full reinstall / first-time setup
@@ -25,8 +25,9 @@ systemctl status  eridu-bond100                    # the wall API (serves /bond1
 systemctl restart eridu-bond100                    # after bond100 SERVING code changes
 systemctl status  eridu-feedback                   # submissions + private review page
 systemctl restart eridu-feedback                   # after feedback service changes
-systemctl list-timers eridu-bond100-sweep.timer    # daily sweep schedule (repo default 05:30 Asia/Jakarta)
-systemctl status  eridu-bond100-sweep.service      # last sweep run result
+TZ=Asia/Jakarta systemctl list-timers --all 'eridu-bond100-*' # sync only, 15:30 WIB
+systemctl status eridu-bond100-sync.service
+systemctl is-enabled eridu-bond100-sweep.timer # expect disabled
 ```
 
 ## Logs
@@ -35,7 +36,7 @@ systemctl status  eridu-bond100-sweep.service      # last sweep run result
 journalctl -u eridu-parser -f
 journalctl -u eridu-bond100 -f                             # wall API live
 journalctl -u eridu-feedback -f                            # feedback API live
-journalctl -u eridu-bond100-sweep.service -n 20 --no-pager # daily sweep outcome
+journalctl -u eridu-bond100-sync.service -n 20 --no-pager # daily bulk outcome
 journalctl -u eridu-parser --since "1 hour ago"
 ```
 
@@ -48,19 +49,26 @@ cd /opt/eridu-ops-api && git pull && systemctl restart eridu-parser
 # Bond100 SERVING endpoints (app.py etc.):
 cd /opt/eridu-ops-api && git pull && systemctl restart eridu-bond100
 
-# Bond100 sweep LOGIC only (sweep_rank.py / rank_client.py / wall_store.py):
+# Bond100 bulk logic (sync_arona.py / wall_store.py):
 cd /opt/eridu-ops-api && git pull            # oneshot; next timer picks it up, no restart
 
 # Feedback service:
 cd /opt/eridu-ops-api && git pull && systemctl restart eridu-feedback
 
-# Bond100 unit file changed (deploy/eridu-bond100-sweep.service):
-cd /opt/eridu-ops-api && git pull
-sudo cp deploy/eridu-bond100-sweep.service /etc/systemd/system/eridu-bond100-sweep.service
-sudo systemctl daemon-reload
+# Bond100 sync units changed:
+cd /opt/eridu-ops-api
+install -m 644 deploy/eridu-bond100-sync.{service,timer} /etc/systemd/system/
+systemctl daemon-reload
+systemctl disable --now eridu-bond100-sweep.timer
+systemctl enable --now eridu-bond100-sync.timer
 ```
 
-## Bond 100 sweep (arona /rank)
+## Bond 100 bulk sync
+
+`systemctl start eridu-bond100-sync.service` runs one validated bulk refresh.
+Failed validation keeps the previous wall. Check quota first.
+
+### Manual rank diagnostics and rollback only
 
 Token: `ARONA_TOKEN=<email>:<token>` in `/opt/eridu-ops-api/.env` (VPS-only, binds to this IP).
 
@@ -75,12 +83,12 @@ sudo -u eridu bash -c 'set -a; source /opt/eridu-ops-api/.env; BOND100_DB_PATH=/
 
 | FLAGS | What it does |
 |---|---|
-| `--global --force` | The daily job. Atomic full rebuild + publish (~48 calls). Run to fix / catch up the wall right now. |
+| `--global --force` | Manual rollback only. Replaces bulk identities with name-based rank rows and can spend 73+ calls. |
 | `--report --limit 60` | Read-only store coverage, stalest first. No arona calls. |
 | `--diagnose-page N` | Drill poisoned page N (size 5 -> size 1) to pinpoint arona's broken record (~15 calls). Clean = `no chunk 500'd now`. |
 | `--tail --dry-run --force` | DEBUG ONLY: preview the retired incremental; writes nothing. |
 
-Why the daily job is `--global --force`, not an incremental `--tail`: arona regenerates **both** the record `key` AND `rankUpdateTime` on every player refresh, so no per-record anchor dedups reliably across time, and an append-only tail can't see removals anyway. `--global` rebuilds from arona's ground truth each run (no drift, ghosts, or dupes); `--force` guarantees it runs even if the shared budget window was spent by manual runs.
+The retired tail needs a full rank baseline. It cannot operate on bulk rows.
 
 Budget usage (read-only):
 
@@ -97,24 +105,14 @@ curl -s https://api.eriduops.com/bond100/summary \
   | python3 -c 'import sys,json;d=json.load(sys.stdin);print("total",d.get("total"),"students",len(d.get("students",[])))'
 ```
 
-Local store audit — dupes (rut/name), missing rut, total (no arona calls):
+Check that the published projections match the private rows (no Arona calls):
 
 ```bash
-sudo -u eridu python3 - <<'PY'
-import json, sqlite3
-db = sqlite3.connect("/opt/eridu-ops-api/var/bond100.sqlite"); db.row_factory = sqlite3.Row
-total = miss = dupe = 0
-for r in db.execute("SELECT student_id, entries FROM bond100_student_rank"):
-    ents = json.loads(r["entries"]); total += len(ents); seen = {}
-    for e in ents:
-        if e.get("rut") is None: miss += 1
-        seen.setdefault((e.get("serverRegion"), e.get("playerName")), []).append(e.get("rut"))
-    dupe += sum(len(v) - 1 for v in seen.values() if len(v) > 1)
-print("store total:", total, "| missing rut:", miss, "| dupes:", dupe)
-PY
+cd /opt/eridu-ops-api/services/bond100
+sudo -u eridu env BOND100_DB_PATH=/opt/eridu-ops-api/var/bond100.sqlite .venv/bin/python wall_store.py --verify
 ```
 
-Invariant: **served total == arona badge** (minus 1 per poisoned record) = healthy. A `dupes` count above 0 means drift crept in; a `--global --force` clears it.
+Same-name players are expected. Never dump private student rows into logs.
 
 ## Update when new game items drop (parser)
 

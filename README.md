@@ -90,7 +90,7 @@ The cap is **3, not higher**: a gating test showed multi-grid accuracy is 100% a
 | `cache/icons/` + `cache/icon_index_*.json` | SchaleDB sprites + index — never committed to git, fetched on deploy |
 | `deploy/setup.sh` | One-shot VPS installer (idempotent) |
 | `deploy/eridu-parser.service` | Inventory parser systemd unit |
-| `deploy/eridu-bond100.service` | Bond 100 Hall systemd unit (paired with `eridu-bond100-sweep.{service,timer}` for the daily `/rank` sweep) |
+| `deploy/eridu-bond100.service` | Bond 100 Hall systemd unit (paired with `eridu-bond100-sync.{service,timer}` for daily bulk sync) |
 | `deploy/eridu-api.nginx.conf` | Nginx reverse proxy + rate limiting config (both services) |
 
 ## Local development
@@ -180,7 +180,7 @@ Rows are global across the batch: screenshot #1 → rows `0..3` (items) / `0..4`
 
 A second service (gunicorn `:5002`, same nginx) backing the `/hall` page on the frontend — a community wall of how many players have reached **Bond 100** with each student, by Global server.
 
-**Bridge model:** arona.icu is the single source of truth. A daily systemd timer runs `sweep_rank.py --global`, a rolling sweep of arona's `friends/rank` global ranking that aggregates per student and atomically rebuilds + publishes the wall to a small SQLite cache. The API just serves that cache: no scraping, no merge logic, no per-entry storage. (An older one-call `_info` baseline, `sync_arona.py`, is retired to a manual re-seed.)
+**Bridge model:** At 15:30 Asia/Jakarta, `sync_arona.py` fetches all servers in one Arona request, validates the five Global regions and atomically publishes the SQLite cache. Player identity is private to the backend. The full `/rank` sweep is disabled by default and retained for manual recovery.
 
 | Endpoint | Purpose |
 |---|---|
